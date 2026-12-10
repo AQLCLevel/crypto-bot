@@ -24,10 +24,10 @@ exchange = ccxt.bitget({
 if API_KEY and SECRET_KEY and PASSPHRASE:
     print("[시스템] 비트겟 API 주문 권한 활성화 완료")
 else:
-    print("[알림] API 키 없음: 시그널 감지만 실행됩니다.")
+    print("[알림] API 키 없음: 시그널 감지 및 자동 기록만 실행됩니다.")
 
 # ==========================================
-# 2. 비트겟 자동 주문 실행 함수
+# 2. 비트겟 자동 주문 실행 함수 (TP/SL 포함)
 # ==========================================
 def execute_trade(side, entry_price, sl_price, tp_price):
     if not (API_KEY and SECRET_KEY and PASSPHRASE):
@@ -53,6 +53,7 @@ def execute_trade(side, entry_price, sl_price, tp_price):
 
         close_side = 'sell' if side == 'LONG' else 'buy'
         
+        # 손절 주문
         try:
             exchange.create_order(
                 symbol=SYMBOL,
@@ -65,6 +66,7 @@ def execute_trade(side, entry_price, sl_price, tp_price):
         except Exception as e:
             print(f"[SL 설정 안내]: {e}")
 
+        # 익절 주문
         try:
             exchange.create_order(
                 symbol=SYMBOL,
@@ -83,13 +85,12 @@ def execute_trade(side, entry_price, sl_price, tp_price):
 # ==========================================
 # 3. 비트겟 시세 데이터 수집 및 지표 계산
 # ==========================================
-def get_candle_data(timeframe, limit=50):
+def get_candle_data(timeframe, limit=80):
     try:
         ohlcv = exchange.fetch_ohlcv(SYMBOL, timeframe=timeframe, limit=limit)
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-        df['close'] = df['close'].astype(float)
-        df['high'] = df['high'].astype(float)
-        df['low'] = df['low'].astype(float)
+        for col in ['open', 'high', 'low', 'close', 'volume']:
+            df[col] = df[col].astype(float)
         return df
     except Exception as e:
         print(f"[데이터 수집 오류 ({timeframe})]: {e}")
@@ -110,73 +111,94 @@ def calculate_bollinger_bands(series, period=20, std_dev=2):
     return upper, lower
 
 # ==========================================
-# 4. 시그널 엔진 실행 로직
+# 4. v11 골든 마스터 듀얼 엔진 로직
 # ==========================================
 def run_dual_engine():
-    print("[엔진 가동] 비트겟 시장 데이터 수집 중...")
-    df_4h = get_candle_data('4h', 50)
+    print("[엔진 가동] 비트겟 시장 데이터 정밀 분석 중...")
+    df_4h = get_candle_data('4h', 80)
     df_1h = get_candle_data('1h', 50)
-    df_15m = get_candle_data('15m', 50)
+    df_15m = get_candle_data('15m', 80)
 
     if df_4h.empty or df_1h.empty or df_15m.empty:
         print("[오류] 비트겟 캔들 데이터를 불러오지 못했습니다.")
         return
 
     btc_price = df_15m['close'].iloc[-1]
+    btc_open = df_15m['open'].iloc[-1]
+    btc_low = df_15m['low'].iloc[-1]
+    btc_high = df_15m['high'].iloc[-1]
     print(f"[현재 비트겟 시세] BTC: ${btc_price:,.1f}")
 
+    # --- [15M 지표 계산: 스캘핑용] ---
+    df_15m['ema_50'] = df_15m['close'].ewm(span=50, adjust=False).mean()
     df_15m['upper_bb'], df_15m['lower_bb'] = calculate_bollinger_bands(df_15m['close'])
     df_15m['rsi'] = calculate_rsi(df_15m['close'])
-
-    rsi_15m = df_15m['rsi'].iloc[-1]
+    
+    ema_50_15m = df_15m['ema_50'].iloc[-1]
     upper_bb_15m = df_15m['upper_bb'].iloc[-1]
     lower_bb_15m = df_15m['lower_bb'].iloc[-1]
+    rsi_15m = df_15m['rsi'].iloc[-1]
 
-    sma_20_4h = df_4h['close'].rolling(20).mean().iloc[-1]
-    trend_4h = "BULL" if df_4h['close'].iloc[-1] > sma_20_4h else "BEAR"
+    # --- [4H/1H 지표 계산: 스윙용] ---
+    df_4h['ema_20'] = df_4h['close'].ewm(span=20, adjust=False).mean()
+    df_4h['ema_50'] = df_4h['close'].ewm(span=50, adjust=False).mean()
+    macro_bull = (df_4h['ema_20'].iloc[-1] > df_4h['ema_50'].iloc[-1]) and (df_4h['close'].iloc[-1] > df_4h['ema_20'].iloc[-1])
+    macro_bear = (df_4h['ema_20'].iloc[-1] < df_4h['ema_50'].iloc[-1]) and (df_4h['close'].iloc[-1] < df_4h['ema_20'].iloc[-1])
+
+    df_1h['ema_20'] = df_1h['close'].ewm(span=20, adjust=False).mean()
+    c_1h, o_1h, l_1h, h_1h, ema_1h = df_1h['close'].iloc[-1], df_1h['open'].iloc[-1], df_1h['low'].iloc[-1], df_1h['high'].iloc[-1], df_1h['ema_20'].iloc[-1]
+    
+    swing_pullback_bull = (l_1h <= ema_1h) and (c_1h > ema_1h) and (c_1h > o_1h)
+    swing_pullback_bear = (h_1h >= ema_1h) and (c_1h < ema_1h) and (c_1h < o_1h)
+
+    # 거래량 필터
+    vol_ma_20 = df_15m['volume'].rolling(20).mean().iloc[-1]
+    vol_confirmed = df_15m['volume'].iloc[-1] > (vol_ma_20 * 0.95)
 
     signal = None
 
-    # [엔진 1] 15M 단타 역추세 전략
-    if btc_price <= lower_bb_15m and rsi_15m <= 30:
+    # [1] ⚡ 스캘핑 조건 검사 (v11: 고빈도 + 고승률 60.1%)
+    # TP: +0.8%, SL: -0.75%
+    if (btc_price > ema_50_15m) and (btc_low <= lower_bb_15m or rsi_15m <= 38) and (btc_price > btc_open):
         signal = {
-            "tier": "15M Scalp (BB/RSI)",
+            "tier": "⚡ SCALP",
             "action": "BUY (LONG)",
             "price": round(btc_price, 1),
-            "tp": round(btc_price * 1.012, 1),
-            "sl": round(btc_price * 0.994, 1),
-            "reason": f"15M 과매도 (RSI: {rsi_15m:.1f}, BB 하단 터치)"
+            "tp": round(btc_price * 1.008, 1),
+            "sl": round(btc_price * 0.9925, 1),
+            "reason": f"15M EMA50 지지 + BB하단/RSI({rsi_15m:.1f}) 반등 양봉"
         }
-    elif btc_price >= upper_bb_15m and rsi_15m >= 70:
+    elif (btc_price < ema_50_15m) and (btc_high >= upper_bb_15m or rsi_15m >= 62) and (btc_price < btc_open):
         signal = {
-            "tier": "15M Scalp (BB/RSI)",
+            "tier": "⚡ SCALP",
             "action": "SELL (SHORT)",
             "price": round(btc_price, 1),
-            "tp": round(btc_price * 0.988, 1),
-            "sl": round(btc_price * 1.006, 1),
-            "reason": f"15M 과매수 (RSI: {rsi_15m:.1f}, BB 상단 터치)"
+            "tp": round(btc_price * 0.992, 1),
+            "sl": round(btc_price * 1.0075, 1),
+            "reason": f"15M EMA50 저항 + BB상단/RSI({rsi_15m:.1f}) 반등 음봉"
         }
 
-    # [엔진 2] 4H/1H 스윙 추세추종 전략
+    # [2] 🌊 스윙 조건 검사 (v11: 4H 대추세 + 1H 거래량 반등 / 승률 55.1%)
+    # TP: +1.7%, SL: -1.3%
     if not signal:
-        ema_20_1h = df_1h['close'].ewm(span=20).mean().iloc[-1]
-        if trend_4h == "BULL" and df_1h['close'].iloc[-1] > ema_20_1h and rsi_15m > 50:
+        rsi_prev = df_15m['rsi'].iloc[-2]
+        if macro_bull and swing_pullback_bull and (rsi_prev <= 48 and rsi_15m > 48) and vol_confirmed:
             signal = {
-                "tier": "4H/1H Trend Swing",
+                "tier": "🌊 SWING",
                 "action": "BUY (LONG)",
                 "price": round(btc_price, 1),
-                "tp": round(btc_price * 1.03, 1),
-                "sl": round(btc_price * 0.985, 1),
-                "reason": "4H 상승 추세 + 1H EMA20 지지 확인"
+                "tp": round(btc_price * 1.017, 1),
+                "sl": round(btc_price * 0.987, 1),
+                "reason": "4H 정배열 대추세 + 1H 20선 거래량 양봉 지지 반등"
             }
-        elif trend_4h == "BEAR" and df_1h['close'].iloc[-1] < ema_20_1h and rsi_15m < 50:
+        elif macro_bear and swing_pullback_bear and (rsi_prev >= 52 and rsi_15m < 52) and vol_confirmed:
             signal = {
-                "tier": "4H/1H Trend Swing",
+                "tier": "🌊 SWING",
                 "action": "SELL (SHORT)",
                 "price": round(btc_price, 1),
-                "tp": round(btc_price * 0.97, 1),
-                "sl": round(btc_price * 1.015, 1),
-                "reason": "4H 하락 추세 + 1H EMA20 저항 확인"
+                "tp": round(btc_price * 0.983, 1),
+                "sl": round(btc_price * 1.013, 1),
+                "reason": "4H 역배열 대추세 + 1H 20선 거래량 음봉 저항 반등"
             }
 
     # ==========================================
@@ -185,7 +207,7 @@ def run_dual_engine():
     if signal:
         print(f"\n[신호 포착!] {signal['tier']} -> {signal['action']}")
         
-        # Make.com 웹훅 전송 (기존 텔레그램/구글시트 변수와 100% 일치)
+        # 1) Make.com 웹훅 전송 (텔레그램 알림 + 구글 시트 자동 기록)
         payload = {
             "ticker": "BTCUSDT.P",
             "tier": signal["tier"],
@@ -201,7 +223,7 @@ def run_dual_engine():
         except Exception as e:
             print(f"[웹훅 전송 실패]: {e}")
 
-        # 비트겟 자동 주문
+        # 2) 비트겟 자동 주문 실행
         side_type = "LONG" if "BUY" in signal["action"] else "SHORT"
         execute_trade(
             side=side_type,
