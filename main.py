@@ -1,239 +1,226 @@
 import os
+import time
 import requests
 import pandas as pd
 import numpy as np
 import ccxt
 
 # ==========================================
-# 1. 환경 설정 및 거래소 초기화
+# 1. 설정 및 환경 변수 로드
 # ==========================================
 WEBHOOK_URL = "https://hook.eu2.make.com/k9f390h9688vrm833yjhv01e8354c4i8"
-SYMBOL = "BTC/USDT:USDT"
 
-API_KEY = os.environ.get("BITGET_API_KEY")
-SECRET_KEY = os.environ.get("BITGET_SECRET_KEY")
-PASSPHRASE = os.environ.get("BITGET_PASSPHRASE")
+API_KEY = os.getenv("BITGET_API_KEY")
+SECRET_KEY = os.getenv("BITGET_SECRET_KEY")
+PASSPHRASE = os.getenv("BITGET_PASSPHRASE")
 
+# 멀티코인 대상 목록 및 종목별 최소 안전 주문 수량
+TARGET_COINS = [
+    {"symbol": "BTC/USDT:USDT", "ticker": "BTC", "size": 0.001},
+    {"symbol": "ETH/USDT:USDT", "ticker": "ETH", "size": 0.01},
+    {"symbol": "SOL/USDT:USDT", "ticker": "SOL", "size": 0.1}
+]
+
+# Bitget CCXT 객체 초기화
 exchange = ccxt.bitget({
-    'apiKey': API_KEY or '',
-    'secret': SECRET_KEY or '',
-    'password': PASSPHRASE or '',
-    'options': {'defaultType': 'swap'}
+    'apiKey': API_KEY,
+    'secret': SECRET_KEY,
+    'password': PASSPHRASE,
+    'enableRateLimit': True,
+    'options': {
+        'defaultType': 'swap'
+    }
 })
 
-if API_KEY and SECRET_KEY and PASSPHRASE:
-    print("[시스템] 비트겟 API 주문 권한 활성화 완료")
-else:
-    print("[알림] API 키 없음: 시그널 감지 및 자동 기록만 실행됩니다.")
-
 # ==========================================
-# 2. 비트겟 자동 주문 실행 함수 (TP/SL 포함)
+# 2. 보조지표 계산 함수
 # ==========================================
-def execute_trade(side, entry_price, sl_price, tp_price):
-    if not (API_KEY and SECRET_KEY and PASSPHRASE):
-        print("[주문 건너뜀] API 키가 설정되지 않았습니다.")
-        return
+def calculate_indicators(df):
+    # RSI (14)
+    delta = df['close'].diff()
+    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+    rs = gain / (loss + 1e-9)
+    df['rsi'] = 100 - (100 / (1 + rs))
 
+    # EMA 20, 50
+    df['ema20'] = df['close'].ewm(span=20, adjust=False).mean()
+    df['ema50'] = df['close'].ewm(span=50, adjust=False).mean()
+
+    # Bollinger Bands (20, 2)
+    df['bb_mid'] = df['close'].rolling(window=20).mean()
+    df['bb_std'] = df['close'].rolling(window=20).std()
+    df['bb_upper'] = df['bb_mid'] + (df['bb_std'] * 2.0)
+    df['bb_lower'] = df['bb_mid'] - (df['bb_std'] * 2.0)
+
+    # Volume SMA (20)
+    df['vol_sma'] = df['volume'].rolling(window=20).mean()
+    return df
+
+def fetch_ohlcv(symbol, timeframe, limit=100):
     try:
-        try:
-            exchange.set_leverage(3, SYMBOL)
-        except Exception:
-            pass
-
-        order_amount = 0.001
-        print(f"\n[주문 시도] {side.upper()} | 수량: {order_amount} BTC | 목표가: {tp_price} | 손절가: {sl_price}")
-
-        order = exchange.create_order(
-            symbol=SYMBOL,
-            type='market',
-            side='buy' if side == 'LONG' else 'sell',
-            amount=order_amount
-        )
-        print(f"[주문 성공] 진입 완료: Order ID {order.get('id')}")
-
-        close_side = 'sell' if side == 'LONG' else 'buy'
-        
-        # 손절 주문
-        try:
-            exchange.create_order(
-                symbol=SYMBOL,
-                type='market',
-                side=close_side,
-                amount=order_amount,
-                params={'stopLossPrice': str(sl_price)}
-            )
-            print(f"[안전장치] 손절가(SL) 설정 완료: {sl_price}")
-        except Exception as e:
-            print(f"[SL 설정 안내]: {e}")
-
-        # 익절 주문
-        try:
-            exchange.create_order(
-                symbol=SYMBOL,
-                type='market',
-                side=close_side,
-                amount=order_amount,
-                params={'takeProfitPrice': str(tp_price)}
-            )
-            print(f"[안전장치] 목표가(TP) 설정 완료: {tp_price}")
-        except Exception as e:
-            print(f"[TP 설정 안내]: {e}")
-
-    except Exception as e:
-        print(f"[주문 실패 - 계좌 잔고 확인 필요]: {e}")
-
-# ==========================================
-# 3. 비트겟 시세 데이터 수집 및 지표 계산
-# ==========================================
-def get_candle_data(timeframe, limit=80):
-    try:
-        ohlcv = exchange.fetch_ohlcv(SYMBOL, timeframe=timeframe, limit=limit)
+        ohlcv = exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
         df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-        for col in ['open', 'high', 'low', 'close', 'volume']:
-            df[col] = df[col].astype(float)
+        df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
         return df
     except Exception as e:
-        print(f"[데이터 수집 오류 ({timeframe})]: {e}")
-        return pd.DataFrame()
-
-def calculate_rsi(series, period=14):
-    delta = series.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-    rs = gain / (loss + 1e-10)
-    return 100 - (100 / (1 + rs))
-
-def calculate_bollinger_bands(series, period=20, std_dev=2):
-    sma = series.rolling(window=period).mean()
-    std = series.rolling(window=period).std()
-    upper = sma + (std * std_dev)
-    lower = sma - (std * std_dev)
-    return upper, lower
+        print(f"[{symbol}] {timeframe} 데이터 수신 실패: {e}")
+        return None
 
 # ==========================================
-# 4. v11 골든 마스터 듀얼 엔진 로직
+# 3. 신호 전송 및 주문 실행 함수
 # ==========================================
-def run_dual_engine():
-    print("[엔진 가동] 비트겟 시장 데이터 정밀 분석 중...")
-    df_4h = get_candle_data('4h', 80)
-    df_1h = get_candle_data('1h', 50)
-    df_15m = get_candle_data('15m', 80)
+def send_alert(ticker, tier, action, price, tp, sl, reason):
+    payload = {
+        "ticker": ticker,
+        "tier": tier,
+        "action": action,
+        "price": round(price, 4),
+        "tp": round(tp, 4),
+        "sl": round(sl, 4),
+        "reason": reason
+    }
+    try:
+        res = requests.post(WEBHOOK_URL, json=payload, timeout=10)
+        print(f"Webhook 알림 전송 완료: {ticker} {action} ({tier}) - 응답 {res.status_code}")
+    except Exception as e:
+        print(f"Webhook 전송 오류: {e}")
 
-    if df_4h.empty or df_1h.empty or df_15m.empty:
-        print("[오류] 비트겟 캔들 데이터를 불러오지 못했습니다.")
+def place_bracket_orders(symbol, action, size, price, tp, sl):
+    try:
+        side = 'buy' if action == 'LONG' else 'sell'
+        
+        # 1. 시장가 진입 주문
+        print(f"[{symbol}] 시장가 {action} 주문 실행 (수량: {size})")
+        market_order = exchange.create_order(
+            symbol=symbol,
+            type='market',
+            side=side,
+            amount=size
+        )
+        print(f"[{symbol}] 진입 주문 성공: {market_order.get('id')}")
+
+        # 2. TP / SL 자동 설정 (Bitget 플랜 주문)
+        opp_side = 'sell' if action == 'LONG' else 'buy'
+
+        # Take Profit
+        exchange.create_order(
+            symbol=symbol,
+            type='market',
+            side=opp_side,
+            amount=size,
+            params={
+                'stopPrice': str(tp),
+                'planType': 'profit_plan',
+                'triggerType': 'market_price',
+                'reduceOnly': True
+            }
+        )
+        # Stop Loss
+        exchange.create_order(
+            symbol=symbol,
+            type='market',
+            side=opp_side,
+            amount=size,
+            params={
+                'stopPrice': str(sl),
+                'planType': 'loss_plan',
+                'triggerType': 'market_price',
+                'reduceOnly': True
+            }
+        )
+        print(f"[{symbol}] 익절가({tp}) / 손절가({sl}) 설정 완료")
+
+    except Exception as e:
+        print(f"[{symbol}] 주문 실행 실패 (잔고 부족 또는 API 제한): {e}")
+
+# ==========================================
+# 4. 개별 코인 분석 및 매매 루프
+# ==========================================
+def analyze_and_trade(coin_info):
+    symbol = coin_info["symbol"]
+    ticker = coin_info["ticker"]
+    size = coin_info["size"]
+
+    print(f"\n==========================================")
+    print(f"[{ticker}] 멀티코인 스캔 시작: {symbol}")
+    print(f"==========================================")
+
+    df_15m = fetch_ohlcv(symbol, '15m', 100)
+    time.sleep(0.3)
+    df_1h = fetch_ohlcv(symbol, '1h', 100)
+    time.sleep(0.3)
+    df_4h = fetch_ohlcv(symbol, '4h', 100)
+
+    if df_15m is None or df_1h is None or df_4h is None:
+        print(f"[{ticker}] 데이터 수신 불완전으로 스캔을 건너뜁니다.")
         return
 
-    btc_price = df_15m['close'].iloc[-1]
-    btc_open = df_15m['open'].iloc[-1]
-    btc_low = df_15m['low'].iloc[-1]
-    btc_high = df_15m['high'].iloc[-1]
-    print(f"[현재 비트겟 시세] BTC: ${btc_price:,.1f}")
+    df_15m = calculate_indicators(df_15m)
+    df_1h = calculate_indicators(df_1h)
+    df_4h = calculate_indicators(df_4h)
 
-    # --- [15M 지표 계산: 스캘핑용] ---
-    df_15m['ema_50'] = df_15m['close'].ewm(span=50, adjust=False).mean()
-    df_15m['upper_bb'], df_15m['lower_bb'] = calculate_bollinger_bands(df_15m['close'])
-    df_15m['rsi'] = calculate_rsi(df_15m['close'])
-    
-    ema_50_15m = df_15m['ema_50'].iloc[-1]
-    upper_bb_15m = df_15m['upper_bb'].iloc[-1]
-    lower_bb_15m = df_15m['lower_bb'].iloc[-1]
-    rsi_15m = df_15m['rsi'].iloc[-1]
+    curr_15m = df_15m.iloc[-1]
+    prev_15m = df_15m.iloc[-2]
+    curr_1h = df_1h.iloc[-1]
+    curr_4h = df_4h.iloc[-1]
 
-    # --- [4H/1H 지표 계산: 스윙용] ---
-    df_4h['ema_20'] = df_4h['close'].ewm(span=20, adjust=False).mean()
-    df_4h['ema_50'] = df_4h['close'].ewm(span=50, adjust=False).mean()
-    macro_bull = (df_4h['ema_20'].iloc[-1] > df_4h['ema_50'].iloc[-1]) and (df_4h['close'].iloc[-1] > df_4h['ema_20'].iloc[-1])
-    macro_bear = (df_4h['ema_20'].iloc[-1] < df_4h['ema_50'].iloc[-1]) and (df_4h['close'].iloc[-1] < df_4h['ema_20'].iloc[-1])
+    close = curr_15m['close']
 
-    df_1h['ema_20'] = df_1h['close'].ewm(span=20, adjust=False).mean()
-    c_1h, o_1h, l_1h, h_1h, ema_1h = df_1h['close'].iloc[-1], df_1h['open'].iloc[-1], df_1h['low'].iloc[-1], df_1h['high'].iloc[-1], df_1h['ema_20'].iloc[-1]
-    
-    swing_pullback_bull = (l_1h <= ema_1h) and (c_1h > ema_1h) and (c_1h > o_1h)
-    swing_pullback_bear = (h_1h >= ema_1h) and (c_1h < ema_1h) and (c_1h < o_1h)
+    # --- 1. 스윙 엔진 검증 (4H + 1H + 15M) ---
+    swing_signal = None
+    # Swing Long
+    if (curr_4h['ema20'] > curr_4h['ema50'] and curr_4h['close'] > curr_4h['ema20']) and \
+       (curr_1h['close'] > curr_1h['ema20'] and curr_1h['close'] > curr_1h['open']) and \
+       (prev_15m['rsi'] <= 48 and curr_15m['rsi'] > 48) and \
+       (curr_15m['volume'] > curr_15m['vol_sma'] * 0.95):
+        swing_signal = 'LONG'
 
-    # 거래량 필터
-    vol_ma_20 = df_15m['volume'].rolling(20).mean().iloc[-1]
-    vol_confirmed = df_15m['volume'].iloc[-1] > (vol_ma_20 * 0.95)
+    # Swing Short
+    elif (curr_4h['ema20'] < curr_4h['ema50'] and curr_4h['close'] < curr_4h['ema20']) and \
+         (curr_1h['close'] < curr_1h['ema20'] and curr_1h['close'] < curr_1h['open']) and \
+         (prev_15m['rsi'] >= 52 and curr_15m['rsi'] < 52) and \
+         (curr_15m['volume'] > curr_15m['vol_sma'] * 0.95):
+        swing_signal = 'SHORT'
 
-    signal = None
+    if swing_signal:
+        tp = close * (1 + 0.017) if swing_signal == 'LONG' else close * (1 - 0.017)
+        sl = close * (1 - 0.013) if swing_signal == 'LONG' else close * (1 + 0.013)
+        reason = f"4H/1H 추세 일치 및 15M RSI {swing_signal} 돌파"
+        send_alert(ticker, "Swing", swing_signal, close, tp, sl, reason)
+        place_bracket_orders(symbol, swing_signal, size, close, tp, sl)
+        return  # 스윙이 발생하면 스캘핑은 건너뜀
 
-    # [1] ⚡ 스캘핑 조건 검사 (v11: 고빈도 + 고승률 60.1%)
-    # TP: +0.8%, SL: -0.75%
-    if (btc_price > ema_50_15m) and (btc_low <= lower_bb_15m or rsi_15m <= 38) and (btc_price > btc_open):
-        signal = {
-            "tier": "⚡ SCALP",
-            "action": "BUY (LONG)",
-            "price": round(btc_price, 1),
-            "tp": round(btc_price * 1.008, 1),
-            "sl": round(btc_price * 0.9925, 1),
-            "reason": f"15M EMA50 지지 + BB하단/RSI({rsi_15m:.1f}) 반등 양봉"
-        }
-    elif (btc_price < ema_50_15m) and (btc_high >= upper_bb_15m or rsi_15m >= 62) and (btc_price < btc_open):
-        signal = {
-            "tier": "⚡ SCALP",
-            "action": "SELL (SHORT)",
-            "price": round(btc_price, 1),
-            "tp": round(btc_price * 0.992, 1),
-            "sl": round(btc_price * 1.0075, 1),
-            "reason": f"15M EMA50 저항 + BB상단/RSI({rsi_15m:.1f}) 반등 음봉"
-        }
+    # --- 2. 스캘핑 엔진 검증 (15M) ---
+    scalp_signal = None
+    # Scalp Long
+    if (close > curr_15m['ema50']) and \
+       (curr_15m['low'] <= curr_15m['bb_lower'] or curr_15m['rsi'] <= 38) and \
+       (close > curr_15m['open']):
+        scalp_signal = 'LONG'
 
-    # [2] 🌊 스윙 조건 검사 (v11: 4H 대추세 + 1H 거래량 반등 / 승률 55.1%)
-    # TP: +1.7%, SL: -1.3%
-    if not signal:
-        rsi_prev = df_15m['rsi'].iloc[-2]
-        if macro_bull and swing_pullback_bull and (rsi_prev <= 48 and rsi_15m > 48) and vol_confirmed:
-            signal = {
-                "tier": "🌊 SWING",
-                "action": "BUY (LONG)",
-                "price": round(btc_price, 1),
-                "tp": round(btc_price * 1.017, 1),
-                "sl": round(btc_price * 0.987, 1),
-                "reason": "4H 정배열 대추세 + 1H 20선 거래량 양봉 지지 반등"
-            }
-        elif macro_bear and swing_pullback_bear and (rsi_prev >= 52 and rsi_15m < 52) and vol_confirmed:
-            signal = {
-                "tier": "🌊 SWING",
-                "action": "SELL (SHORT)",
-                "price": round(btc_price, 1),
-                "tp": round(btc_price * 0.983, 1),
-                "sl": round(btc_price * 1.013, 1),
-                "reason": "4H 역배열 대추세 + 1H 20선 거래량 음봉 저항 반등"
-            }
+    # Scalp Short
+    elif (close < curr_15m['ema50']) and \
+         (curr_15m['high'] >= curr_15m['bb_upper'] or curr_15m['rsi'] >= 62) and \
+         (close < curr_15m['open']):
+        scalp_signal = 'SHORT'
 
-    # ==========================================
-    # 5. 실행 결과 발송 및 거래소 주문
-    # ==========================================
-    if signal:
-        print(f"\n[신호 포착!] {signal['tier']} -> {signal['action']}")
-        
-        # 1) Make.com 웹훅 전송 (텔레그램 알림 + 구글 시트 자동 기록)
-        payload = {
-            "ticker": "BTCUSDT.P",
-            "tier": signal["tier"],
-            "action": signal["action"],
-            "price": signal["price"],
-            "tp": signal["tp"],
-            "sl": signal["sl"],
-            "reason": signal["reason"]
-        }
-        try:
-            requests.post(WEBHOOK_URL, json=payload, timeout=10)
-            print("[웹훅 전송 성공] 텔레그램 및 구글 시트로 전송되었습니다.")
-        except Exception as e:
-            print(f"[웹훅 전송 실패]: {e}")
+    if scalp_signal:
+        tp = close * (1 + 0.008) if scalp_signal == 'LONG' else close * (1 - 0.008)
+        sl = close * (1 - 0.0075) if scalp_signal == 'LONG' else close * (1 + 0.0075)
+        reason = f"EMA50 추세 동조 및 볼밴/RSI {scalp_signal} 반등"
+        send_alert(ticker, "Scalp", scalp_signal, close, tp, sl, reason)
+        place_bracket_orders(symbol, scalp_signal, size, close, tp, sl)
+        return
 
-        # 2) 비트겟 자동 주문 실행
-        side_type = "LONG" if "BUY" in signal["action"] else "SHORT"
-        execute_trade(
-            side=side_type,
-            entry_price=signal["price"],
-            sl_price=signal["sl"],
-            tp_price=signal["tp"]
-        )
+    print(f"[{ticker}] 현재 진입 조건에 일치하는 신호가 없습니다.")
 
-    else:
-        print("[조건 미충족] 현재 진입할 수 있는 시그널이 없습니다. (정상 대기 중)")
-
+# ==========================================
+# 메인 실행부
+# ==========================================
 if __name__ == "__main__":
-    run_dual_engine()
+    print("=== 멀티코인 트레이딩 엔진 가동 (BTC, ETH, SOL) ===")
+    for coin in TARGET_COINS:
+        analyze_and_trade(coin)
+        time.sleep(0.5)  # API 과부하 방지 딜레이
+    print("\n=== 모든 코인 분석 완료 ===")
