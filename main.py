@@ -8,7 +8,7 @@ import ccxt
 # ==========================================
 # 1. 설정 및 환경 변수 로드
 # ==========================================
-WEBHOOK_URL = "https://hook.eu2.make.com/k9f390h9688vrm833yjhv01e8354c4i8"
+WEBHOOK_URL = os.getenv("MAKE_WEBHOOK_URL")
 
 API_KEY = os.getenv("BITGET_API_KEY")
 SECRET_KEY = os.getenv("BITGET_SECRET_KEY")
